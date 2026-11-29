@@ -1,0 +1,11 @@
+{
+  "name": "datix-lead-hunter",
+  "owner": { "name": "Datix AI" },
+  "plugins": [
+    {
+      "name": "datix-lead-hunter",
+      "source": "./",
+      "description": "Country-scale business scraping and lead generation skills for Claude Code."
+    }
+  ]
+}

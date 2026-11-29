@@ -1,0 +1,254 @@
+"""Google Maps source (opt-in). Drives a real Chromium through Playwright,
+searches "<query>" around a point and reads the result list.
+
+Read this before using it:
+- Automated access to Google Maps is against Google's Terms of Service.
+  You must pass --accept-google-tos to plan a job, and you carry that risk.
+- The browser identifies as itself. No proxy rotation, no CAPTCHA solving,
+  no fingerprint tricks. If Google shows an "unusual traffic" page we wait,
+  try once more, and then mark the task 'blocked' and stop the worker.
+- Keep workers low (1 or 2) and use OSM for bulk coverage. Google Maps is
+  best used to add ratings, review counts and phones to towns you care about.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import urllib.parse
+from typing import Any
+
+from .. import db, geo
+from ..net import Blocked
+
+RESULT_CAP = 110  # Google shows at most about 120 results per search
+DEFAULT_ZOOM = 13
+
+
+def plan(area: geo.Area, queries: list[str], place_kinds: tuple[str, ...], max_places: int | None) -> list[dict]:
+    places = geo.towns(area, place_kinds)
+    if not places:
+        # Small area with no town nodes: search at its centre.
+        places = [{"name": area.name.split(",")[0], "lat": (area.south + area.north) / 2,
+                   "lng": (area.west + area.east) / 2, "place": "area"}]
+    if max_places:
+        places = places[:max_places]
+    return [{"query": q, "near": p["name"], "lat": p["lat"], "lng": p["lng"], "zoom": DEFAULT_ZOOM}
+            for p in places for q in queries]
+
+
+# ------------------------------------------------------------------ parsing
+
+_ID_RX = re.compile(r"!1s(0x[0-9a-f]+:0x[0-9a-f]+)")
+_LAT_RX = re.compile(r"!3d(-?\d+\.\d+)")
+_LNG_RX = re.compile(r"!4d(-?\d+\.\d+)")
+_PHONE_RX = re.compile(r"(\+?\d[\d \-()]{6,}\d)")
+
+
+def parse_place_url(href: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if m := _ID_RX.search(href):
+        out["gmaps_id"] = m.group(1)
+    if m := _LAT_RX.search(href):
+        out["lat"] = float(m.group(1))
+    if m := _LNG_RX.search(href):
+        out["lng"] = float(m.group(1))
+    return out
+
+
+def parse_card_text(text: str) -> dict[str, Any]:
+    """Pull rating, reviews, category, address and phone out of a result card's text."""
+    out: dict[str, Any] = {}
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in lines:
+        m = re.match(r"^(\d\.\d)\s*\(?([\d,]+)?\)?", ln)
+        if m and "rating" not in out:
+            out["rating"] = float(m.group(1))
+            if m.group(2):
+                out["reviews"] = int(m.group(2).replace(",", ""))
+            continue
+        if "·" in ln and "category" not in out:
+            parts = [p.strip() for p in ln.split("·") if p.strip()]
+            if parts and not re.match(r"^[\d.]+$", parts[0]):
+                out["category"] = parts[0]
+            if len(parts) > 1 and not _PHONE_RX.fullmatch(parts[-1]):
+                out["address"] = parts[-1]
+        m = _PHONE_RX.search(ln)
+        if m and "phone" not in out and not re.match(r"^\d\.\d", ln):
+            digits = re.sub(r"\D", "", m.group(1))
+            if 7 <= len(digits) <= 15:
+                out["phone"] = m.group(1).strip()
+    return out
+
+
+def search_url(query: str, near: str, lat: float, lng: float, zoom: int) -> str:
+    q = urllib.parse.quote(f"{query} near {near}")
+    return f"https://www.google.com/maps/search/{q}/@{lat},{lng},{zoom}z?hl=en"
+
+
+# ------------------------------------------------------------------ browser
+
+class Browser:
+    """One Chromium per worker thread."""
+
+    def __init__(self, headed: bool = False):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            raise SystemExit("Google Maps needs Playwright: pip install playwright && python -m playwright install chromium")
+        self._pw = sync_playwright().start()
+        self.browser = self._pw.chromium.launch(headless=not headed)
+        self.ctx = self.browser.new_context(locale="en-US", viewport={"width": 1280, "height": 900})
+        self.page = self.ctx.new_page()
+
+    def close(self) -> None:
+        try:
+            self.browser.close()
+        finally:
+            self._pw.stop()
+
+
+def _blocked(page) -> bool:
+    url = page.url
+    if "/sorry/" in url:
+        return True
+    try:
+        body = page.inner_text("body", timeout=2000)[:3000].lower()
+    except Exception:
+        return False
+    return "unusual traffic" in body or "not a robot" in body
+
+
+def _handle_consent(page) -> None:
+    """EU consent page: choose 'Reject all' (the privacy-preserving option)."""
+    if "consent." not in page.url:
+        return
+    for label in ("Reject all", "Reject All"):
+        btn = page.get_by_role("button", name=label)
+        if btn.count():
+            btn.first.click()
+            page.wait_for_load_state("domcontentloaded")
+            return
+
+
+def scrape_search(page, url: str, limit: int = 200, details: bool = False) -> list[dict[str, Any]]:
+    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    _handle_consent(page)
+    for wait in (60, 180):
+        if not _blocked(page):
+            break
+        time.sleep(wait)
+        page.reload(wait_until="domcontentloaded")
+    if _blocked(page):
+        raise Blocked("Google Maps showed an unusual-traffic page")
+
+    feed = page.locator('div[role="feed"]')
+    try:
+        feed.wait_for(timeout=15000)
+    except Exception:
+        # A single exact match opens the place page directly, or nothing was found.
+        return [_read_place_page(page)] if "/maps/place/" in page.url else []
+
+    seen = 0
+    stale = 0
+    while True:
+        cards = page.locator('div[role="feed"] a[href*="/maps/place/"]')
+        count = cards.count()
+        if count >= limit:
+            break
+        end = page.locator("text=You've reached the end of the list")
+        if end.count():
+            break
+        feed.evaluate("el => el.scrollBy(0, el.scrollHeight)")
+        time.sleep(1.5)
+        stale = stale + 1 if count == seen else 0
+        seen = count
+        if stale >= 4:
+            break
+
+    results = []
+    cards = page.locator('div[role="feed"] a[href*="/maps/place/"]')
+    for i in range(min(cards.count(), limit)):
+        a = cards.nth(i)
+        href = a.get_attribute("href") or ""
+        name = a.get_attribute("aria-label") or ""
+        try:
+            text = a.locator("xpath=..").inner_text(timeout=3000)
+        except Exception:
+            text = ""
+        rec = {"name": name.strip(), **parse_place_url(href), **parse_card_text(text), "_href": href}
+        if rec["name"]:
+            results.append(rec)
+
+    if details:
+        for rec in results:
+            try:
+                page.goto(rec["_href"], wait_until="domcontentloaded", timeout=45000)
+                if _blocked(page):
+                    raise Blocked("Google Maps showed an unusual-traffic page")
+                rec.update({k: v for k, v in _read_place_page(page).items() if v and k != "name"})
+                time.sleep(2.0)
+            except Blocked:
+                raise
+            except Exception:
+                continue
+    return results
+
+
+def _read_place_page(page) -> dict[str, Any]:
+    out: dict[str, Any] = {**parse_place_url(page.url)}
+    try:
+        page.locator("h1").first.wait_for(timeout=10000)
+        out["name"] = page.locator("h1").first.inner_text().strip()
+    except Exception:
+        pass
+    def attr(sel: str, name: str) -> str | None:
+        loc = page.locator(sel)
+        return loc.first.get_attribute(name) if loc.count() else None
+    if (tel := attr('button[data-item-id^="phone:tel:"]', "data-item-id")):
+        out["phone"] = tel.split("phone:tel:", 1)[1]
+    if (site := attr('a[data-item-id="authority"]', "href")):
+        out["website"] = site
+    if (addr := attr('button[data-item-id="address"]', "aria-label")):
+        out["address"] = addr.replace("Address:", "").strip()
+    return out
+
+
+# ------------------------------------------------------------------ task
+
+_browsers: dict[int, Browser] = {}
+
+
+def run_task(con, payload: dict[str, Any], requeue, *, headed: bool = False, details: bool = False) -> int:
+    import threading
+    tid = threading.get_ident()
+    if tid not in _browsers:
+        _browsers[tid] = Browser(headed=headed)
+    page = _browsers[tid].page
+    url = search_url(payload["query"], payload["near"], payload["lat"], payload["lng"], payload.get("zoom", DEFAULT_ZOOM))
+    results = scrape_search(page, url, details=details)
+    for rec in results:
+        rec.pop("_href", None)
+        rec["query"] = payload["query"]
+        rec.setdefault("city", payload["near"])
+        db.upsert_business(con, rec, "gmaps")
+    # Deep scan: a full result list means there are more places, so zoom in on 4 quarters.
+    zoom = payload.get("zoom", DEFAULT_ZOOM)
+    if len(results) >= RESULT_CAP and zoom < 17:
+        step = 0.04 * (2 ** (DEFAULT_ZOOM - zoom))
+        for dlat in (-step, step):
+            for dlng in (-step, step):
+                requeue({**payload, "lat": payload["lat"] + dlat, "lng": payload["lng"] + dlng, "zoom": zoom + 1})
+    time.sleep(3.0)
+    return len(results)
+
+
+def close_current() -> None:
+    """Close this thread's browser (Playwright objects must close on their own thread)."""
+    import threading
+    b = _browsers.pop(threading.get_ident(), None)
+    if b:
+        try:
+            b.close()
+        except Exception:
+            pass

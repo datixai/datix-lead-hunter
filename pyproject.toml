@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "datix-lead-hunter"
+version = "0.1.0"
+description = "Multi-source business scraping and lead generation, built as Claude Code skills."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Datix AI" }]
+keywords = ["lead-generation", "web-scraping", "openstreetmap", "google-maps", "claude-code", "agent-skills"]
+dependencies = []
+
+[project.optional-dependencies]
+offline = ["osmium>=3.7"]
+gmaps = ["playwright>=1.40"]
+excel = ["openpyxl>=3.1"]
+all = ["osmium>=3.7", "playwright>=1.40", "openpyxl>=3.1"]
+
+[project.scripts]
+leadhunter = "leadhunter.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["leadhunter*"]

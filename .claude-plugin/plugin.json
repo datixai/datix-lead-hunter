@@ -1,0 +1,10 @@
+{
+  "name": "datix-lead-hunter",
+  "version": "0.1.0",
+  "description": "Country-scale business scraping and lead generation skills: OpenStreetMap, Google Maps (opt-in), website enrichment, email checks, scoring, CRM export, Reddit intent and YouTube channels.",
+  "author": { "name": "Datix AI" },
+  "homepage": "https://github.com/datixai/datix-lead-hunter",
+  "repository": "https://github.com/datixai/datix-lead-hunter",
+  "license": "MIT",
+  "keywords": ["lead-generation", "scraping", "openstreetmap", "google-maps", "crm"]
+}
