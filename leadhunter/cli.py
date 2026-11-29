@@ -142,6 +142,64 @@ def cmd_export(a):
     out({"exported": len(rows), "file": str(path.resolve()), "format": fmt})
 
 
+def cmd_sheet(a):
+    from . import sheet
+    out(sheet.write(_con(a), a.out, cc=a.phone_cc, source=a.source, category=a.category,
+                    city=a.city, query=a.query, min_score=a.min_score,
+                    with_message=a.with_message, sender=a.sender, llm=a.llm))
+
+
+def cmd_messages(a):
+    from . import sheet
+    log = None if a.quiet else (lambda m: print(m, file=sys.stderr, flush=True))
+    out(sheet.refresh_messages(a.file, a.sender, a.llm, a.overwrite, log))
+
+
+def cmd_maps_sheet(a):
+    """Google Maps search -> details -> website emails -> clean 12-column sheet (added to the same file)."""
+    from . import sheet
+    if not a.accept_google_tos:
+        raise SystemExit("Google Maps scraping is against Google's Terms of Service. Re-run with "
+                         "--accept-google-tos if you accept that risk.")
+    con = _con(a)
+    title = f"Google Maps {a.search} in {a.area}"
+    queries = gmaps.expand_queries(a.search)
+    old = con.execute("SELECT id FROM jobs WHERE kind='gmaps' AND title=? AND status!='done' ORDER BY id DESC",
+                      (title,)).fetchone()
+    if old:
+        job = old["id"]  # same search again: carry on where it stopped, do not repeat finished searches
+    else:
+        area = geo.resolve_area(a.area)
+        kinds = tuple(k.strip() for k in a.places.split(","))
+        town_list = None
+        if a.towns_pbf:
+            from .sources import pbf
+            town_list = pbf.towns(Path(a.towns_pbf), pbf.Border(pbf.area_polygon(a.area)), kinds)
+            if a.max_places:
+                town_list = town_list[:a.max_places]
+        payloads = gmaps.plan(area, queries, kinds, a.max_places, town_list)
+        job = db.create_job(con, "gmaps", title, {"area": a.area, "queries": queries,
+                                                  "towns": sorted({p["near"] for p in payloads})})
+        db.add_tasks(con, job, "gmaps", payloads)
+    if a.plan_only:
+        st = db.job_status(con, job)
+        st["towns"] = json.loads(con.execute("SELECT params FROM jobs WHERE id=?", (job,)).fetchone()[0]).get("towns")
+        st["search_terms"] = len(queries)
+        out(st)
+        return
+    report = {"maps": worker.run_job(a.db, job, a.workers, {"headed": a.headed, "details": True}, quiet=a.quiet)}
+    if not a.no_enrich:
+        p = enrich.plan(con)
+        ejob = db.create_job(con, "enrich", "Website enrichment", {"count": len(p)})
+        db.add_tasks(con, ejob, "enrich", p)
+        report["websites"] = worker.run_job(a.db, ejob, 8, quiet=a.quiet)
+        report["email_status"] = enrich.verify_all(con)
+    report["sheet"] = sheet.write(con, a.out, cc=a.phone_cc, source="gmaps",
+                                  query=queries[0] if len(queries) == 1 else None,
+                                  with_message=a.with_message, sender=a.sender, llm=a.llm)
+    out(report)
+
+
 def cmd_top(a):
     rows = export.query(_con(a), **_filters(a))
     out([{k: r.get(k) for k in ("id", "name", "category", "city", "score", "email", "phone", "website", "score_reasons")}
@@ -295,6 +353,45 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True)
     p.add_argument("--format", choices=["csv", "xlsx", "json", "hubspot", "pipedrive"])
     _add_filters(p); p.set_defaults(fn=cmd_export)
+
+    p = sub.add_parser("sheet", help="Clean 12-column sheet (CSV or single-sheet XLSX); adds new rows to an existing file")
+    p.add_argument("--out", required=True)
+    p.add_argument("--phone-cc", help="Country calling code for local numbers, e.g. 92 (Pakistan), 44 (UK)")
+    p.add_argument("--source", choices=["gmaps", "osm"], help="Only businesses from this source")
+    p.add_argument("--query", help="Only businesses found by this search word")
+    p.add_argument("--category"); p.add_argument("--city"); p.add_argument("--min-score", type=int)
+    p.add_argument("--with-message", action="store_true", help="Add 'Has website' and 'Own message' columns after Maps link")
+    p.add_argument("--sender", default="our team", help='Who the message is from, e.g. "Datix AI, a software company in AJK"')
+    p.add_argument("--llm", help="Rewrite messages with a local model, e.g. ollama:llama3.1 (default: templates, no AI)")
+    p.set_defaults(fn=cmd_sheet)
+
+    p = sub.add_parser("maps-sheet", help="Google Maps search to a clean 12-column sheet in one go")
+    p.add_argument("--search", required=True,
+                   help='What to search, e.g. "restaurants" (comma list), or "all" for about 50 everyday business types')
+    p.add_argument("--towns-pbf", help="Take the town list from a local .osm.pbf (when the live servers are down)")
+    p.add_argument("--plan-only", action="store_true", help="Only create the job and show the number of searches")
+    p.add_argument("--area", required=True, help='City or region, e.g. "Kotli, Pakistan"')
+    p.add_argument("--out", required=True, help="CSV or XLSX; an existing file gets only the new rows")
+    p.add_argument("--phone-cc", help="Country calling code, e.g. 92")
+    p.add_argument("--places", default="city,town", help="For regions: town kinds to search in")
+    p.add_argument("--max-places", type=int)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--no-enrich", action="store_true", help="Skip visiting websites for emails")
+    p.add_argument("--accept-google-tos", action="store_true")
+    p.add_argument("--headed", action="store_true")
+    p.add_argument("--with-message", action="store_true", help="Add 'Has website' and 'Own message' columns after Maps link")
+    p.add_argument("--sender", default="our team", help='Who the message is from, e.g. "Datix AI, a software company in AJK"')
+    p.add_argument("--llm", help="Rewrite messages with a local model, e.g. ollama:llama3.1 (default: templates, no AI)")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_maps_sheet)
+
+    p = sub.add_parser("messages", help="Add or rewrite the Has website and Own message columns of a sheet file")
+    p.add_argument("--file", required=True)
+    p.add_argument("--sender", default="our team")
+    p.add_argument("--llm", help="ollama:<model> to rewrite with a local model")
+    p.add_argument("--overwrite", action="store_true", help="Rewrite messages that are already filled")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_messages)
 
     p = sub.add_parser("top", help="Show the best leads (compact)")
     _add_filters(p); p.set_defaults(fn=cmd_top, limit=20)

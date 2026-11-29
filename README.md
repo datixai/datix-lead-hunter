@@ -62,6 +62,12 @@ leadhunter top --limit 20
 leadhunter export --out leads/pakistan-health.xlsx --min-score 40
 ```
 
+Clean outreach sheet straight from Google Maps (opt-in), with 12 fixed columns, mobile numbers first and new rows added to the same file:
+
+```
+leadhunter maps-sheet --search "restaurants" --area "Austin, Texas" --phone-cc 1 --out leads/austin-restaurants.xlsx --accept-google-tos
+```
+
 See [docs/SETUP.md](docs/SETUP.md) for API keys, the plugin install and running your own Overpass server.
 
 ## Built to be polite

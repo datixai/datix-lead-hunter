@@ -102,8 +102,11 @@ CREATE INDEX IF NOT EXISTS ix_tasks_job ON tasks(job_id, status);
 # Fields a later source may fill in when an earlier one left them empty.
 MERGE_FIELDS = [
     "category", "address", "city", "region", "country", "lat", "lng", "phone",
-    "website", "rating", "reviews", "opening_hours", "osm_id", "gmaps_id", "query",
+    "website", "rating", "reviews", "opening_hours", "osm_id", "gmaps_id", "query", "maps_url", "closed",
 ]
+
+# Columns added after v0.1.0; created on first connect of an older database.
+LATER_COLUMNS = {"maps_url": "TEXT", "other_phones": "TEXT DEFAULT '[]'", "closed": "TEXT"}
 
 
 def connect(path: str | None = None) -> sqlite3.Connection:
@@ -115,6 +118,10 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     con.execute("PRAGMA busy_timeout=60000")
     con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(SCHEMA)
+    have = {r["name"] for r in con.execute("PRAGMA table_info(businesses)")}
+    for col, typ in LATER_COLUMNS.items():
+        if col not in have:
+            con.execute(f"ALTER TABLE businesses ADD COLUMN {col} {typ}")
     return con
 
 
@@ -215,7 +222,7 @@ def upsert_business(con: sqlite3.Connection, rec: dict[str, Any], source: str) -
 def update_business(con: sqlite3.Connection, biz_id: int, **fields: Any) -> None:
     if not fields:
         return
-    for k in ("emails", "socials", "tech"):
+    for k in ("emails", "socials", "tech", "other_phones"):
         if k in fields and not isinstance(fields[k], str):
             fields[k] = json.dumps(fields[k])
     fields["updated_at"] = _now()

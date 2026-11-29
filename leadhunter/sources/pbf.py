@@ -175,6 +175,35 @@ def import_file(con, path: Path, cats: list[str], border: Border | None, label: 
     return stats
 
 
+def towns(path: Path, border: Border | None, kinds: tuple[str, ...] = ("city", "town")) -> list[dict]:
+    """Every populated place of these kinds inside the border, biggest first (from a local file)."""
+    try:
+        import osmium
+    except ImportError:
+        raise SystemExit("Reading towns from a .pbf needs pyosmium: pip install osmium")
+    found: list[dict] = []
+
+    class H(osmium.SimpleHandler):
+        def node(self, n):
+            kind = n.tags.get("place")
+            if kind not in kinds or "name" not in n.tags or not n.location.valid():
+                return
+            lat, lng = n.location.lat, n.location.lon
+            if border and not border.contains(lng, lat):
+                return
+            try:
+                pop = int(str(n.tags.get("population", "0")).replace(",", "").split()[0])
+            except ValueError:
+                pop = 0
+            found.append({"name": n.tags.get("name:en") or n.tags.get("name"), "place": kind,
+                          "lat": lat, "lng": lng, "population": pop})
+
+    H().apply_file(str(path))
+    rank = {k: i for i, k in enumerate(("city", "town", "village", "suburb", "hamlet"))}
+    found.sort(key=lambda p: (rank.get(p["place"], 9), -p["population"]))
+    return found
+
+
 def run(con, area_query: str | None, extract: str | None, file: str | None, cats: list[str],
         data_dir: Path, progress=None) -> dict[str, Any]:
     if file:

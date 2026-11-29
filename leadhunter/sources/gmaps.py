@@ -25,16 +25,56 @@ RESULT_CAP = 110  # Google shows at most about 120 results per search
 DEFAULT_ZOOM = 13
 
 
-def plan(area: geo.Area, queries: list[str], place_kinds: tuple[str, ...], max_places: int | None) -> list[dict]:
-    places = geo.towns(area, place_kinds)
+# "--search all": Google Maps has no "every business" search, so we run
+# these everyday business types one by one in every town.
+ALL_TERMS = [
+    "restaurant", "cafe", "bakery", "sweets shop", "hotel", "guest house", "grocery store", "supermarket",
+    "general store", "clothing store", "boutique", "shoe store", "jewelry store", "cosmetics store",
+    "mobile phone shop", "electronics store", "computer shop", "hardware store", "furniture store",
+    "paint store", "pharmacy", "hospital", "clinic", "doctor", "dentist", "medical laboratory",
+    "school", "college", "academy", "beauty salon", "barber shop", "gym", "real estate agency",
+    "travel agency", "car dealer", "car repair", "motorcycle shop", "tyre shop", "petrol station", "bank",
+    "insurance agency", "lawyer", "accountant", "printing shop", "tailor", "photographer", "wedding hall",
+    "construction company", "building materials", "courier service", "veterinary",
+]
+
+
+# Villages get a few broad searches only: 51 searches in every village would take weeks.
+VILLAGE_TERMS = ["shop", "store", "restaurant", "clinic", "school"]
+
+
+def expand_queries(search: str) -> list[str]:
+    out: list[str] = []
+    for q in (s.strip() for s in search.split(",")):
+        if not q:
+            continue
+        out += ALL_TERMS if q.lower() == "all" else [q]
+    return list(dict.fromkeys(out))
+
+
+def plan(area: geo.Area, queries: list[str], place_kinds: tuple[str, ...], max_places: int | None,
+         towns_list: list[dict] | None = None) -> list[dict]:
+    small = (area.north - area.south) < 0.3 and (area.east - area.west) < 0.3
+    places: list[dict] = list(towns_list or [])
+    if not places and not small and "none" not in place_kinds:
+        try:
+            places = geo.towns(area, place_kinds)
+        except (ConnectionError, geo.OverpassError):
+            places = []  # town list unavailable: fall back to the area centre
     if not places:
         # Small area with no town nodes: search at its centre.
         places = [{"name": area.name.split(",")[0], "lat": (area.south + area.north) / 2,
                    "lng": (area.west + area.east) / 2, "place": "area"}]
     if max_places:
         places = places[:max_places]
-    return [{"query": q, "near": p["name"], "lat": p["lat"], "lng": p["lng"], "zoom": DEFAULT_ZOOM}
-            for p in places for q in queries]
+    out = []
+    for p in places:
+        small_place = p.get("place") in ("village", "hamlet")
+        terms = [q for q in VILLAGE_TERMS] if small_place and len(queries) > len(VILLAGE_TERMS) else queries
+        zoom = 15 if small_place else DEFAULT_ZOOM
+        out += [{"query": q, "near": p["name"], "lat": p["lat"], "lng": p["lng"], "zoom": zoom} for q in terms]
+    # Towns first, so the most useful results arrive early.
+    return out
 
 
 # ------------------------------------------------------------------ parsing
@@ -61,6 +101,11 @@ def parse_card_text(text: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for ln in lines:
+        low = ln.lower()
+        if "permanently closed" in low:
+            out["closed"] = "permanent"
+        elif "temporarily closed" in low:
+            out.setdefault("closed", "temporary")
         m = re.match(r"^(\d\.\d)\s*\(?([\d,]+)?\)?", ln)
         if m and "rating" not in out:
             out["rating"] = float(m.group(1))
@@ -96,8 +141,11 @@ class Browser:
             from playwright.sync_api import sync_playwright
         except ImportError:
             raise SystemExit("Google Maps needs Playwright: pip install playwright && python -m playwright install chromium")
+        import os
         self._pw = sync_playwright().start()
-        self.browser = self._pw.chromium.launch(headless=not headed)
+        # LEADHUNTER_BROWSER=chrome or msedge uses the browser already installed (no Chromium download).
+        channel = os.environ.get("LEADHUNTER_BROWSER") or None
+        self.browser = self._pw.chromium.launch(headless=not headed, channel=channel)
         self.ctx = self.browser.new_context(locale="en-US", viewport={"width": 1280, "height": 900})
         self.page = self.ctx.new_page()
 
@@ -147,7 +195,10 @@ def scrape_search(page, url: str, limit: int = 200, details: bool = False) -> li
         feed.wait_for(timeout=15000)
     except Exception:
         # A single exact match opens the place page directly, or nothing was found.
-        return [_read_place_page(page)] if "/maps/place/" in page.url else []
+        if "/maps/place/" not in page.url:
+            return []
+        one = _read_place_page(page)
+        return [{**one, "_href": page.url}] if one.get("name") else []
 
     seen = 0
     stale = 0
@@ -211,6 +262,14 @@ def _read_place_page(page) -> dict[str, Any]:
         out["website"] = site
     if (addr := attr('button[data-item-id="address"]', "aria-label")):
         out["address"] = addr.replace("Address:", "").strip()
+    cat = page.locator('button[jsaction*="category"]')
+    if cat.count():
+        try:
+            out["category"] = cat.first.inner_text(timeout=2000).strip()
+        except Exception:
+            pass
+    if page.locator("text=Permanently closed").count():
+        out["closed"] = "permanent"
     return out
 
 
@@ -228,7 +287,9 @@ def run_task(con, payload: dict[str, Any], requeue, *, headed: bool = False, det
     url = search_url(payload["query"], payload["near"], payload["lat"], payload["lng"], payload.get("zoom", DEFAULT_ZOOM))
     results = scrape_search(page, url, details=details)
     for rec in results:
-        rec.pop("_href", None)
+        rec["maps_url"] = rec.pop("_href", None) or None
+        if rec.get("closed") == "permanent":
+            continue  # never store permanently closed places
         rec["query"] = payload["query"]
         rec.setdefault("city", payload["near"])
         db.upsert_business(con, rec, "gmaps")

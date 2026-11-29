@@ -41,3 +41,44 @@ python -m playwright install chromium
 ## Not done on purpose
 
 There are no proxy rotation, CAPTCHA solving, fingerprint spoofing or login features. On the EU consent page it picks "Reject all".
+
+## One clean sheet in one go (for outreach tools and spreadsheets)
+
+```
+leadhunter maps-sheet --search "restaurants" --area "Kotli, Pakistan" --phone-cc 92 --out leads/kotli-restaurants.xlsx --accept-google-tos
+```
+
+The command does four things:
+1. Searches Google Maps.
+2. Opens each place to get its phone, website, category and address.
+3. Visits each business website for emails and extra phones.
+4. Writes one table with exactly these headers:
+
+`Business name,Category,City,Address,Phone,Other phones,Email,Website,Owner,Rating,Reviews,Maps link`
+
+The table follows these rules:
+- One row per business. A business with the same name and phone appears only once.
+- Permanently closed places are skipped.
+- Missing data leaves the cell empty. It never says "N/A".
+- Each value stays on one line, in plain text, with no emoji and no formulas.
+- Phone holds one number in international form (`+92 300 1234567`), a mobile if there is one. Other numbers go in Other phones, separated by ` ; `.
+- Website holds the business's own site only. A Facebook or Instagram page goes there only when there is no site.
+- Email comes from the listing or the business website and is never guessed.
+- Owner is always left empty, because no public source gives owner names reliably.
+
+Running it again with the same `--out` adds only new businesses to that same file. Prefer `.xlsx`: its phone cells are stored as text. Some Excel versions read a CSV cell that starts with `+` as a formula.
+
+### Every business in a whole state, with a message per business
+
+```
+leadhunter maps-sheet --search all --area "<state, country>" --places city,town,village --towns-pbf <country>.osm.pbf --phone-cc <code> --with-message --sender "<who you are>" --out leads/<state>.xlsx --accept-google-tos --plan-only
+```
+
+How it works:
+- `--search all` runs about 50 everyday business types in every city and town, and 5 broad searches in every village.
+- `--towns-pbf` takes the town list from an offline Geofabrik file. Use it when the live servers are down.
+- `--plan-only` shows the number of searches. Remove it to start.
+- Running the same command again resumes the job.
+- `--with-message` adds two columns: `Has website` (Yes or No) and `Own message`. The message is a template built from that business's real facts and costs no AI.
+- To rewrite the messages later with a local model: `leadhunter messages --file leads/<state>.xlsx --sender "<who you are>" --llm ollama:<model> --overwrite`.
+- Set `LEADHUNTER_BROWSER=chrome` (or `msedge`) to use the installed browser instead of downloading Chromium.

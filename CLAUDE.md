@@ -12,6 +12,7 @@ Datix AI's public, open-source (MIT) Claude Code skill pack and Python CLI for c
   - Offline country import (`import-osm`): Geofabrik .osm.pbf plus real border filter (pyosmium). Added because the public Overpass servers were down or timing out during testing.
   - Docs and examples made international (the tool works for any country, state or city).
   - Pushed to GitHub as public repo datixai/datix-lead-hunter.
+  - `sheet` / `maps-sheet`: fixed 12-column outreach sheet (Piyam layout), mobile-first +CC phones, skip permanently closed, dedupe by name and phone, append to the same file, optional Has website and Own message columns (template messages, optional local Ollama rewrite), `--search all` (51 business types, 5 for villages), towns from a .pbf, resume of the same job, `LEADHUNTER_BROWSER=chrome`.
 - In progress: none.
 - Waiting on: first live offline run (Pakistan extract, 151 MB, was downloading very slowly on the home PC, about 0.5 MB a minute). Google Maps module not yet run live (Playwright not installed). Reddit and YouTube not run live (no API keys yet).
 
@@ -58,3 +59,4 @@ tests/               offline unit tests (python -m unittest)
 
 ## Progress log
 - 2026-11-29: v0.1.0 built. Researched gosom, mahanaicoach, yfe404, firecrawl, sergebulaev (LinkedIn, Facebook), producthunt-skills, gmapsscraper. Live Overpass tests: Kotli District (6 businesses), Islamabad (75 before stop), Azad Kashmir stalled (Overpass down), so added offline `import-osm`. Examples made international. 16 unit tests pass. First push to GitHub.
+- 2026-11-29 (evening): Added the Piyam sheet export, `maps-sheet`, `messages`, `--search all`, towns from .pbf, installed-browser channel. Fixed: Excel file stayed locked after reading on Windows. 24 tests pass. Google Maps still not run live (Playwright package being installed on the home PC). Plan for the AJK run is in D:\Piyam\docs\AJK-Business-Scrape-Plan.md.

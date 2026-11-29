@@ -77,9 +77,20 @@ def enrich_one(con, payload: dict[str, Any], requeue=None) -> int:
     }
     if found_emails and not row["email"]:
         fields["email"] = found_emails[0]
-    if found_phones and not row["phone"]:
-        fields["phone"] = found_phones[0]
-        fields["norm_phone"] = db.norm_phone(found_phones[0])
+    main = row["phone"]
+    if found_phones and not main:
+        main = found_phones[0]
+        fields["phone"] = main
+        fields["norm_phone"] = db.norm_phone(main)
+    if found_phones:
+        seen = {db.norm_phone(main)}
+        others = json.loads(row["other_phones"] or "[]") if "other_phones" in row.keys() else []
+        seen |= {db.norm_phone(p) for p in others}
+        for p in found_phones:
+            if db.norm_phone(p) not in seen:
+                others.append(p)
+                seen.add(db.norm_phone(p))
+        fields["other_phones"] = others
     db.update_business(con, row["id"], **fields)
     return len(found_emails)
 
