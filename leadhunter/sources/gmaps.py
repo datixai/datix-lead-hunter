@@ -13,15 +13,20 @@ Read this before using it:
 
 from __future__ import annotations
 
+import json
 import re
 import time
 import urllib.parse
-from typing import Any
+from typing import Any, Callable
 
 from .. import db, geo
 from ..net import Blocked
 
 RESULT_CAP = 110  # Google shows at most about 120 results per search
+# Google fills a result list to about 120 even in a small town by pulling in places from
+# further away, so a full list alone does not mean there are more places. Zoom in only
+# when the search also found this many places we had not seen before.
+NEW_FOR_SPLIT = 30
 DEFAULT_ZOOM = 13
 
 
@@ -179,7 +184,10 @@ def _handle_consent(page) -> None:
             return
 
 
-def scrape_search(page, url: str, limit: int = 200, details: bool = False) -> list[dict[str, Any]]:
+def scrape_search(page, url: str, limit: int = 200, details: bool = False,
+                  known: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
+    """Read one search result list. With details, open each place page, except places
+    that `known` says were already read in an earlier search (marked `_known`)."""
     page.goto(url, wait_until="domcontentloaded", timeout=60000)
     _handle_consent(page)
     for wait in (60, 180):
@@ -229,10 +237,13 @@ def scrape_search(page, url: str, limit: int = 200, details: bool = False) -> li
             text = ""
         rec = {"name": name.strip(), **parse_place_url(href), **parse_card_text(text), "_href": href}
         if rec["name"]:
+            rec["_known"] = bool(known and known(rec))
             results.append(rec)
 
     if details:
         for rec in results:
+            if rec["_known"]:
+                continue  # already opened in an earlier search, do not visit it again
             try:
                 page.goto(rec["_href"], wait_until="domcontentloaded", timeout=45000)
                 if _blocked(page):
@@ -278,6 +289,12 @@ def _read_place_page(page) -> dict[str, Any]:
 _browsers: dict[int, Browser] = {}
 
 
+def _seen_on_maps(con, rec: dict[str, Any]) -> bool:
+    """True when this place is already stored from an earlier Google Maps search."""
+    row = db.find_existing(con, rec)
+    return row is not None and "gmaps" in json.loads(row["sources"] or "[]")
+
+
 def run_task(con, payload: dict[str, Any], requeue, *, headed: bool = False, details: bool = False) -> int:
     import threading
     tid = threading.get_ident()
@@ -285,17 +302,19 @@ def run_task(con, payload: dict[str, Any], requeue, *, headed: bool = False, det
         _browsers[tid] = Browser(headed=headed)
     page = _browsers[tid].page
     url = search_url(payload["query"], payload["near"], payload["lat"], payload["lng"], payload.get("zoom", DEFAULT_ZOOM))
-    results = scrape_search(page, url, details=details)
+    results = scrape_search(page, url, details=details, known=lambda r: _seen_on_maps(con, r))
+    new = sum(1 for r in results if not r.get("_known"))
     for rec in results:
+        rec.pop("_known", None)
         rec["maps_url"] = rec.pop("_href", None) or None
         if rec.get("closed") == "permanent":
             continue  # never store permanently closed places
         rec["query"] = payload["query"]
         rec.setdefault("city", payload["near"])
         db.upsert_business(con, rec, "gmaps")
-    # Deep scan: a full result list means there are more places, so zoom in on 4 quarters.
+    # Deep scan: a full result list with many new places means there are more, so zoom in on 4 quarters.
     zoom = payload.get("zoom", DEFAULT_ZOOM)
-    if len(results) >= RESULT_CAP and zoom < 17:
+    if len(results) >= RESULT_CAP and new >= NEW_FOR_SPLIT and zoom < 17:
         step = 0.04 * (2 ** (DEFAULT_ZOOM - zoom))
         for dlat in (-step, step):
             for dlng in (-step, step):

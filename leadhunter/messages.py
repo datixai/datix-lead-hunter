@@ -79,7 +79,9 @@ def with_local_model(facts: dict, draft: str, llm: str) -> str:
     prompt = (
         "Rewrite this first-contact WhatsApp message to a local business so it sounds personal and natural. "
         "Use ONLY these facts, never invent anything (no owner names, no prices, no claims). "
-        "Keep it under 70 words, plain text, one paragraph, no emoji, keep the opt-out sentence.\n"
+        "Say you found them on Google Maps; never say what you were searching for. "
+        "Keep it under 90 words, plain text, one paragraph, no emoji, no dashes. Finish every sentence, "
+        "and end with this exact sentence: If you are not interested, reply 'no' and we will not message again.\n"
         f"Facts: {json.dumps(facts, ensure_ascii=False)}\nDraft: {draft}\nMessage:"
     )
     body = json.dumps({"model": model, "prompt": prompt, "stream": False,
@@ -91,5 +93,25 @@ def with_local_model(facts: dict, draft: str, llm: str) -> str:
             text = json.loads(r.read()).get("response", "").strip()
     except Exception:
         return draft
-    text = " ".join(text.split()).strip('"')
-    return text if 20 <= len(text) <= 700 else draft
+    return check_rewrite(text, facts, draft)
+
+
+OPT_OUT = "reply 'no' and we will not message again."
+
+
+def tidy(text: str) -> str:
+    """No long dashes or curly quotes (they also come in from Google Maps business names)."""
+    for bad, good in ((" – ", ", "), (" — ", ", "), ("—", ", "), ("–", "-"), ("‑", "-"),
+                      ("‘", "'"), ("’", "'"), ("“", '"'), ("”", '"')):
+        text = text.replace(bad, good)
+    return " ".join(text.split()).strip('"').replace(" ,", ",")
+
+
+def check_rewrite(text: str, facts: dict, draft: str) -> str:
+    """Tidy a model rewrite and keep it only if it is complete, else use the draft."""
+    text = tidy(text)
+    facts = {**facts, "business": tidy(str(facts.get("business") or ""))}
+    name = (facts.get("business") or "").lower()
+    ok = (20 <= len(text) <= 700 and text.lower().endswith(OPT_OUT)
+          and (not name or name in text.lower()))
+    return text if ok else draft

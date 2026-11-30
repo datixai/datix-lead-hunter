@@ -124,3 +124,12 @@ class TestMessages(unittest.TestCase):
         self.assertEqual((r["added_now"], r["messages_written"]), (0, 0))
         con.close()
         d.cleanup()
+
+def test_check_rewrite_keeps_good_and_rejects_cut_text():
+    from leadhunter.messages import check_rewrite
+    facts = {"business": "Shan Cafe"}
+    good = "Hi Shan Cafe \u2014 nice 4.5\u2011star place. If you are not interested, reply 'no' and we will not message again."
+    out = check_rewrite(good, facts, "DRAFT")
+    assert out.startswith("Hi Shan Cafe, nice 4.5-star") and "\u2014" not in out
+    assert check_rewrite("Hi Shan Cafe, we are Datix AI,", facts, "DRAFT") == "DRAFT"
+    assert check_rewrite("Hi there. If you are not interested, reply 'no' and we will not message again.", facts, "DRAFT") == "DRAFT"

@@ -230,7 +230,7 @@ def fill_messages(rows: list[list[Any]], sender: str, llm: str | None = None, ov
             facts = {"business": name, "category": cat, "city": city, "rating": rating, "reviews": reviews,
                      "has_own_website": own, "sender": sender}
             draft = messages.with_local_model(facts, draft, llm)
-        r[13] = plain(draft)
+        r[13] = plain(messages.tidy(draft))
         done += 1
         if progress and done % 25 == 0:
             progress(f"messages written: {done}")
